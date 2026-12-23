@@ -1216,7 +1216,7 @@ local function headerValue(headers, name)
     return nil
 end
 
-local function queryStockfish(fen, depth)
+local function queryStockfishRaw(fen, depth)
     local t0 = os.clock()
     local url = URL_STOCKFISH .. "?fen=" .. HttpService:UrlEncode(fen) .. "&depth=" .. tostring(depth)
     local lastErr = "http failed"
@@ -1268,7 +1268,28 @@ local function queryStockfish(fen, depth)
     return nil, lastErr
 end
 
-local function queryCloud(fen)
+-- In-flight coalescing: when the eval bar and the move engine ask the same question at the same
+-- time, one HTTP request is made and every caller receives its answer.
+local sfInflight = {}
+local function queryStockfish(fen, depth)
+    local k = tostring(fen) .. "#" .. tostring(depth)
+    local pending = sfInflight[k]
+    if pending then
+        while not pending.done do task.wait(0.03) end
+        return pending.res, pending.err
+    end
+    local entry = { done = false }
+    sfInflight[k] = entry
+    local ok, res, err = pcall(queryStockfishRaw, fen, depth)
+    if not ok then res, err = nil, tostring(res) end
+    entry.res, entry.err, entry.done = res, err, true
+    task.delay(3, function()
+        if sfInflight[k] == entry then sfInflight[k] = nil end
+    end)
+    return res, err
+end
+
+local function queryCloudRaw(fen)
     local t0 = os.clock()
     local url = URL_CLOUD .. "?fen=" .. HttpService:UrlEncode(fen) .. "&multiPv=1"
     local body, err = httpGet(url)
@@ -1292,6 +1313,24 @@ local function queryCloud(fen)
         source = "Lichess cloud",
         latency = os.clock() - t0,
     }
+end
+
+local cloudInflight = {}
+local function queryCloud(fen)
+    local pending = cloudInflight[fen]
+    if pending then
+        while not pending.done do task.wait(0.02) end
+        return pending.res, pending.err
+    end
+    local entry = { done = false }
+    cloudInflight[fen] = entry
+    local ok, res, err = pcall(queryCloudRaw, fen)
+    if not ok then res, err = nil, tostring(res) end
+    entry.res, entry.err, entry.done = res, err, true
+    task.delay(3, function()
+        if cloudInflight[fen] == entry then cloudInflight[fen] = nil end
+    end)
+    return res, err
 end
 
 local function queryChessDB(fen)
@@ -1389,70 +1428,95 @@ local function localReadPiece(piece)
     return nil, 0
 end
 
+-- Precomputed material + piece-square tables for every board piece code (white 1..6, black
+-- 9..14). Built once at load so the hot evaluation loop does zero table allocation per call.
+local PIECE_MG, PIECE_EG = {}, {}
+do
+    local function build(color)
+        local offset = color > 0 and 0 or 8
+        for pt = 1, 6 do
+            local code = pt + offset
+            local mg, eg = {}, {}
+            for idx = 1, 120 do
+                mg[idx], eg[idx] = 0, 0
+                local d = idx - 22
+                local file = d % 10
+                local rank = math.floor(d / 10)
+                if file >= 0 and file <= 7 and rank >= 0 and rank <= 7 then
+                    local centerDist = math.abs(file - 3.5) + math.abs(rank - 3.5)
+                    local bonus, egBonus = 0, 0
+                    if pt == 1 then
+                        local adv = color > 0 and rank or (7 - rank)
+                        bonus = adv * 8
+                        if file >= 3 and file <= 4 then bonus += 12 end
+                        if adv == 6 then bonus += 70 elseif adv == 5 then bonus += 25 end
+                    elseif pt == 2 then
+                        bonus = 34 - centerDist * 7
+                    elseif pt == 3 then
+                        bonus = 22 - centerDist * 4
+                    elseif pt == 4 then
+                        local adv = color > 0 and rank or (7 - rank)
+                        if adv == 6 then bonus += 22 end
+                        if file >= 2 and file <= 5 then bonus += 6 end
+                    elseif pt == 5 then
+                        bonus = 10 - centerDist * 2
+                    elseif pt == 6 then
+                        local adv = color > 0 and rank or (7 - rank)
+                        bonus = adv == 0 and 18 or (adv == 1 and -4 or -18)
+                        if file == 6 or file == 2 then bonus += 10 end
+                        egBonus = 18 - centerDist * 5
+                    end
+                    mg[idx] = (LOCAL_VAL[pt] + bonus) * color
+                    eg[idx] = (LOCAL_VAL[pt] + (pt == 6 and egBonus or bonus)) * color
+                end
+            end
+            PIECE_MG[code] = mg
+            PIECE_EG[code] = eg
+        end
+    end
+    build(1)
+    build(-1)
+end
+
+-- Scratch pawn-file counters: localEvalWhite never yields, so one shared pair is safe and
+-- allocation-free.
+local wPawnFiles = { 0, 0, 0, 0, 0, 0, 0, 0 }
+local bPawnFiles = { 0, 0, 0, 0, 0, 0, 0, 0 }
+
 local function localEvalWhite(pos)
     local sq = pos.sq
-    local score = 0
-    local wB, bB, wP, bP = 0, 0, 0, 0
-    local wPawnFiles, bPawnFiles = {}, {}
-    local wPhase, bPhase = 0, 0
-    local evalPos = {}
+    local mgT, egT, valT = PIECE_MG, PIECE_EG, LOCAL_VAL
+    local wf, bf = wPawnFiles, bPawnFiles
+    for i = 1, 8 do wf[i] = 0; bf[i] = 0 end
+    local mgScore, egScore = 0, 0
+    local wB, bB, wP, bP, material = 0, 0, 0, 0, 0
     for idx = 1, 120 do
-        local piece = sq[idx]
-        local pt, color = localReadPiece(piece)
-        if pt then
-            local v = LOCAL_VAL[pt]
-            if color > 0 then wPhase += v else bPhase += v end
-            evalPos[#evalPos + 1] = { idx = idx, pt = pt, color = color }
-            if pt == 1 then
-                if color > 0 then wP += 1 else bP += 1 end
-            elseif pt == 3 then
-                if color > 0 then wB += 1 else bB += 1 end
+        local pc = sq[idx]
+        if pc > 0 then
+            local mg = mgT[pc]
+            if mg then
+                local pt = pc >= 9 and (pc - 8) or pc
+                material += valT[pt]
+                mgScore += mg[idx]
+                egScore += egT[pc][idx]
+                if pt == 1 then
+                    local file = (idx - 22) % 10
+                    if pc >= 9 then bP += 1; bf[file + 1] += 1 else wP += 1; wf[file + 1] += 1 end
+                elseif pt == 3 then
+                    if pc >= 9 then bB += 1 else wB += 1 end
+                end
             end
         end
     end
-    local phaseMaterial = wPhase + bPhase
-    local endgame = phaseMaterial <= 2800
-    for _, e in ipairs(evalPos) do
-        local d = e.idx - 22
-        local file = d % 10
-        local rank = math.floor(d / 10)
-        local pt, color = e.pt, e.color
-        local v = LOCAL_VAL[pt]
-        local bonus = 0
-        local centerDist = math.abs(file - 3.5) + math.abs(rank - 3.5)
-        if pt == 1 then
-            local adv = color > 0 and rank or (7 - rank)
-            bonus = adv * 8
-            if file >= 3 and file <= 4 then bonus += 12 end
-            if adv == 6 then bonus += 70 elseif adv == 5 then bonus += 25 end
-            local files = color > 0 and wPawnFiles or bPawnFiles
-            files[file] = (files[file] or 0) + 1
-        elseif pt == 2 then
-            bonus = 34 - centerDist * 7
-        elseif pt == 3 then
-            bonus = 22 - centerDist * 4
-        elseif pt == 4 then
-            local adv = color > 0 and rank or (7 - rank)
-            if adv == 6 then bonus += 22 end
-            if file >= 2 and file <= 5 then bonus += 6 end
-        elseif pt == 5 then
-            bonus = 10 - centerDist * 2
-        elseif pt == 6 then
-            if endgame then
-                bonus = 18 - centerDist * 5
-            else
-                local homeRank = color > 0 and 0 or 7
-                local adv = color > 0 and rank or (7 - rank)
-                bonus = adv == 0 and 18 or (adv == 1 and -4 or -18)
-                if file == 6 or file == 2 then bonus += 10 end
-            end
-        end
-        score += (v + bonus) * color
-    end
+    local score = material <= 2800 and egScore or mgScore
     if wB >= 2 then score += 32 end
     if bB >= 2 then score -= 32 end
-    for _, n in pairs(wPawnFiles) do if n > 1 then score -= (n - 1) * 14 end end
-    for _, n in pairs(bPawnFiles) do if n > 1 then score -= (n - 1) * 14 end end
+    for f = 1, 8 do
+        local wn = wf[f]
+        if wn > 1 then score -= (wn - 1) * 14 end
+        local bn = bf[f]
+        if bn > 1 then score -= (bn - 1) * 14 end
+    end
     if wP == 0 then score -= 15 end
     if bP == 0 then score -= 15 end
     return score
@@ -1465,15 +1529,35 @@ local function pickLocalMove(pos, opts)
     if not (Engine and type(pos) == "table") then return nil end
     opts = type(opts) == "table" and opts or {}
     local started = os.clock()
-    local budget = tonumber(opts.budget) or 0.20
-    local maxDepth = tonumber(opts.maxDepth) or 4
+    local budget = tonumber(opts.budget) or 0.12
+    local maxDepth = math.min(6, math.max(1, math.floor(tonumber(opts.maxDepth) or 4)))
     local onDepth = type(opts.onDepth) == "function" and opts.onDepth or nil
     local shouldStop = type(opts.shouldStop) == "function" and opts.shouldStop or nil
+    local yieldEvery = math.clamp(tonumber(opts.yieldEvery) or 0.006, 0.003, 0.05)
     local E = Engine
     local root = E.clone(pos)
-    local deadline = started + budget
     local nodes = 0
     local aborted = false
+
+    -- CPU-sliced search: work is measured excluding time parked in task.wait(). Every few ms the
+    -- search yields a frame, so a deep local search never freezes Roblox, and the total work is
+    -- capped by `budget` so it cannot burn CPU for a whole second per position.
+    local workUsed = 0
+    local sliceStart = os.clock()
+    local nextYieldAt = sliceStart + yieldEvery
+    local function checkpoint()
+        local now = os.clock()
+        if workUsed + (now - sliceStart) >= budget then return false end
+        if shouldStop and shouldStop() then return false end
+        if now >= nextYieldAt then
+            workUsed += now - sliceStart
+            task.wait()
+            sliceStart = os.clock()
+            nextYieldAt = sliceStart + yieldEvery
+            if shouldStop and shouldStop() then return false end
+        end
+        return true
+    end
 
     local function sideEval(p)
         local white = localEvalWhite(p)
@@ -1505,7 +1589,7 @@ local function pickLocalMove(pos, opts)
 
     local function negamax(p, depth, alpha, beta, ply)
         nodes += 1
-        if nodes % 48 == 0 and (os.clock() > deadline or (shouldStop and shouldStop())) then aborted = true; return 0 end
+        if nodes % 16 == 0 and not checkpoint() then aborted = true; return 0 end
         local moves = E.legalMoves(p)
         if #moves == 0 then
             local st = E.status(p)
@@ -1534,7 +1618,7 @@ local function pickLocalMove(pos, opts)
         local ordered = orderMoves(root, moves)
         local bestMove, bestVal, bestDepth = nil, 0, 0
         for depth = 1, maxDepth do
-            if shouldStop and shouldStop() then aborted = true; break end
+            if not checkpoint() then aborted = true; break end
             local alpha = -LOCAL_INF
             local iterBest, iterVal = nil, -LOCAL_INF
             for i = 1, #ordered do
@@ -1543,7 +1627,6 @@ local function pickLocalMove(pos, opts)
                 local sc = -negamax(root, depth - 1, -LOCAL_INF, -alpha, 1)
                 E.unmake(root, mv)
                 if aborted then break end
-                -- small root jitter breaks ties between equal moves
                 sc += math.random() * 0.01
                 if sc > iterVal then iterVal = sc; iterBest = mv end
                 if sc > alpha then alpha = sc end
@@ -1554,7 +1637,6 @@ local function pickLocalMove(pos, opts)
                 local okP, uNow = pcall(E.uci, iterBest)
                 pcall(onDepth, depth, iterVal, (okP and type(uNow) == "string") and uNow:lower() or nil)
             end
-            if depth >= 3 and os.clock() > deadline - 0.05 then break end
             if math.abs(iterVal) >= LOCAL_MATE - 100 then break end
         end
         return bestMove, bestVal, bestDepth
@@ -1941,14 +2023,17 @@ end
 local hintFrame = nil
 local hintShown = nil
 
+local hintBindingCacheFor, hintBindingCacheFn, hintBindingCachePalette = nil, nil, nil
 local function hintBindings()
     refreshModules()
-    if not (BoardController and type(BoardController.arrow) == "function") then return nil end
-    local okInfo, info = pcall(debug.getinfo, BoardController.arrow, "u")
+    local arrowFn = BoardController and BoardController.arrow
+    if type(arrowFn) ~= "function" then return nil end
+    if hintBindingCacheFor == arrowFn then return hintBindingCacheFn, hintBindingCachePalette end
+    local okInfo, info = pcall(debug.getinfo, arrowFn, "u")
     if not okInfo or type(info) ~= "table" then return nil end
     local drawArrow, theme = nil, nil
     for i = 1, (info.nups or 0) do
-        local ok, v = pcall(debug.getupvalue, BoardController.arrow, i)
+        local ok, v = pcall(debug.getupvalue, arrowFn, i)
         if ok then
             if type(v) == "function" and not drawArrow then
                 local ok2, info2 = pcall(debug.getinfo, v, "u")
@@ -1962,7 +2047,10 @@ local function hintBindings()
         end
     end
     if type(drawArrow) ~= "function" then return nil end
-    return drawArrow, theme and theme.Palette or nil
+    hintBindingCacheFor = arrowFn
+    hintBindingCacheFn = drawArrow
+    hintBindingCachePalette = theme and theme.Palette or nil
+    return hintBindingCacheFn, hintBindingCachePalette
 end
 
 local function arrowColor(res, palette)
@@ -2085,6 +2173,17 @@ local function evalDraw(kind, props)
     return obj
 end
 
+-- Drawing property writes are the expensive part of the per-frame bar, so every write goes
+-- through a shadow cache: unchanged Position / Size / Color / Text / Visible values cost nothing.
+local evalShadow = setmetatable({}, { __mode = "k" })
+local function dset(obj, prop, val)
+    local s = evalShadow[obj]
+    if not s then s = {}; evalShadow[obj] = s end
+    if s[prop] == val then return end
+    s[prop] = val
+    obj[prop] = val
+end
+
 -- Chess.com-style bar, modelled from chess.com's own evaluation bar and the Patzer v5 fidelity
 -- pass (EvalBar.tsx): 18px wide, snug against the left edge of the board, warm charcoal top for
 -- Black's share and pure white bottom for White's share, thin border, a faint board-green zero
@@ -2108,10 +2207,11 @@ end
 
 hideEvalBar = function()
     if not evalObjs.ready then return end
-    for k, obj in pairs(evalObjs) do
-        if k ~= "ready" and k ~= "visible" and typeof(obj) == "userdata" then
-            pcall(function() obj.Visible = false end)
-        end
+    if not evalObjs.visible then return end
+    local E = evalObjs
+    for _, key in ipairs({ "dark", "white", "tick", "frame", "chip", "chipRing", "label" }) do
+        local obj = E[key]
+        if obj then pcall(dset, obj, "Visible", false) end
     end
     evalObjs.visible = false
 end
@@ -2133,6 +2233,7 @@ resetEvalBar = function()
     evalState.status = "idle"
     evalState.updatedAt = 0
     evalState.label = "…"
+    evalState.rectAt = nil
 end
 
 -- Chess.com / Lichess win-expectancy sigmoid over centipawns; forced mate fills the whole bar.
@@ -2237,6 +2338,7 @@ local function startEval(g)
         local rem = type(g.meClock) == "number" and g.meClock or 600
         targetDepth = effectiveDepth(state.strength, rem, fast)
     end
+    local legalByUci = nil
     local function offer(res, fromEngine)
         if evalState.generation ~= gen or type(res) ~= "table" then return end
         local incoming = res
@@ -2259,8 +2361,8 @@ local function startEval(g)
         end
         local uci = type(incoming.uci) == "string" and incoming.uci:lower() or nil
         if uci then
-            local map = legalMap(posClone or g.pos)
-            local mv = map[uci]
+            if not legalByUci then legalByUci = legalMap(posClone or g.pos) end
+            local mv = legalByUci[uci]
             if not mv then return end
             incoming.uci = uci
             incoming.san = sanFor(posClone or g.pos, mv, uci)
@@ -2326,8 +2428,9 @@ local function startEval(g)
                 offer(res)
             end
             pickLocalMove(posClone, {
-                budget = 0.9,
-                maxDepth = 5,
+                budget = 0.18,
+                maxDepth = 4,
+                yieldEvery = 0.006,
                 onDepth = publish,
                 shouldStop = function() return evalState.generation ~= gen or evalState.trustedReady == true end,
             })
@@ -2352,6 +2455,21 @@ local function startEval(g)
     task.spawn(function()
         task.wait(0.30)
         if evalState.generation ~= gen or evalState.trustedReady then return end
+        -- Our move engine already asks Stockfish about this exact position: ride its answer
+        -- instead of spending a second request. Only query here if it settles without a score.
+        local activeSlot = slot
+        if activeSlot and activeSlot.key == g.key and not activeSlot.played then
+            local waited = 0
+            while slot == activeSlot and not activeSlot.played and not activeSlot.result and not activeSlot.rescueResult and not evalState.trustedReady and waited < 1.8 do
+                task.wait(0.05)
+                waited += 0.05
+            end
+            if evalState.generation ~= gen or evalState.trustedReady then return end
+            local sr = activeSlot.result
+            if sr and (tonumber(sr.eval) ~= nil or (tonumber(sr.mate) ~= nil and tonumber(sr.mate) ~= 0)) then
+                return
+            end
+        end
         local res, err = queryStockfish(fen, targetDepth)
         if res then
             if evalState.generation == gen then offer(res) end
@@ -2427,14 +2545,20 @@ local function renderEvalBar()
         hideEvalBar()
         return
     end
-    local ap, asz = boardRect()
+    local now = os.clock()
+    -- The board's absolute rectangle is polled at ~8 Hz instead of walking the PlayerGui tree on
+    -- every render step; the drawings are then positioned from the cached rectangle.
+    if not evalState.rectAt or now - evalState.rectAt >= 0.12 then
+        evalState.rectAt = now
+        evalState.rectAP, evalState.rectASZ = boardRect()
+    end
+    local ap, asz = evalState.rectAP, evalState.rectASZ
     if not ap or not asz then
         hideEvalBar()
         return
     end
     ensureEvalDrawings()
     local E = evalObjs
-    local now = os.clock()
     local dt = math.min(0.1, math.max(0, now - (evalState.lastFrame or now)))
     evalState.lastFrame = now
     local target = evalState.targetShare or 0.5
@@ -2455,23 +2579,23 @@ local function renderEvalBar()
     local y = ap.Y
     local fillH = h * share
     local boundaryY = y + h - fillH
-    E.dark.Position = Vector2.new(x, y)
-    E.dark.Size = Vector2.new(w, h)
-    E.dark.Visible = true
+    dset(E.dark, "Position", Vector2.new(x, y))
+    dset(E.dark, "Size", Vector2.new(w, h))
+    dset(E.dark, "Visible", true)
     if fillH > 0.5 then
-        E.white.Position = Vector2.new(x, boundaryY)
-        E.white.Size = Vector2.new(w, fillH)
-        E.white.Visible = true
+        dset(E.white, "Position", Vector2.new(x, boundaryY))
+        dset(E.white, "Size", Vector2.new(w, fillH))
+        dset(E.white, "Visible", true)
     else
-        E.white.Visible = false
+        dset(E.white, "Visible", false)
     end
     -- Faint board-green zero tick at the halfway line.
-    E.tick.Position = Vector2.new(x, y + h * 0.5 - 0.5)
-    E.tick.Size = Vector2.new(w, 1)
-    E.tick.Visible = true
-    E.frame.Position = Vector2.new(x, y)
-    E.frame.Size = Vector2.new(w, h)
-    E.frame.Visible = true
+    dset(E.tick, "Position", Vector2.new(x, y + h * 0.5 - 0.5))
+    dset(E.tick, "Size", Vector2.new(w, 1))
+    dset(E.tick, "Visible", true)
+    dset(E.frame, "Position", Vector2.new(x, y))
+    dset(E.frame, "Size", Vector2.new(w, h))
+    dset(E.frame, "Visible", true)
     -- Floating score chip on the advantaged side: bottom for White, top for Black.
     local labelOn = state.evalBarNumber ~= false
     local text = evalState.label or "…"
@@ -2486,26 +2610,26 @@ local function renderEvalBar()
         if chipX + chipW > maxRight then chipX = maxRight - chipW end
     end
     if whiteAdv then
-        E.chip.Color = Color3.fromRGB(255, 255, 255)
-        E.chipRing.Color = Color3.fromRGB(190, 184, 172)
-        E.chipRing.Transparency = 0.35
-        E.label.Color = Color3.fromRGB(38, 36, 33)
+        dset(E.chip, "Color", Color3.fromRGB(255, 255, 255))
+        dset(E.chipRing, "Color", Color3.fromRGB(190, 184, 172))
+        dset(E.chipRing, "Transparency", 0.35)
+        dset(E.label, "Color", Color3.fromRGB(38, 36, 33))
     else
-        E.chip.Color = Color3.fromRGB(38, 36, 33)
-        E.chipRing.Color = Color3.fromRGB(112, 105, 94)
-        E.chipRing.Transparency = 0.45
-        E.label.Color = Color3.fromRGB(255, 255, 255)
+        dset(E.chip, "Color", Color3.fromRGB(38, 36, 33))
+        dset(E.chipRing, "Color", Color3.fromRGB(112, 105, 94))
+        dset(E.chipRing, "Transparency", 0.45)
+        dset(E.label, "Color", Color3.fromRGB(255, 255, 255))
     end
-    E.chip.Position = Vector2.new(chipX, chipY)
-    E.chip.Size = Vector2.new(chipW, chipH)
-    E.chip.Visible = labelOn
-    E.chipRing.Position = Vector2.new(chipX, chipY)
-    E.chipRing.Size = Vector2.new(chipW, chipH)
-    E.chipRing.Visible = labelOn
-    E.label.Visible = labelOn
+    dset(E.chip, "Position", Vector2.new(chipX, chipY))
+    dset(E.chip, "Size", Vector2.new(chipW, chipH))
+    dset(E.chip, "Visible", labelOn)
+    dset(E.chipRing, "Position", Vector2.new(chipX, chipY))
+    dset(E.chipRing, "Size", Vector2.new(chipW, chipH))
+    dset(E.chipRing, "Visible", labelOn)
+    dset(E.label, "Visible", labelOn)
     if labelOn then
-        E.label.Text = text
-        E.label.Position = Vector2.new(chipX + chipW / 2, chipY + chipH / 2)
+        dset(E.label, "Text", text)
+        dset(E.label, "Position", Vector2.new(chipX + chipW / 2, chipY + chipH / 2))
     end
     evalObjs.visible = true
 end
@@ -2970,8 +3094,27 @@ local function tick()
                 else
                     rescueAfter = math.min(state.localFallbackAfter, math.max(0.6, (slot.rem or 600) * 0.12))
                 end
-                if elapsed >= rescueAfter then
-                    chosen = pickLocalMove(slot.posClone)
+                if slot.rescueResult then
+                    chosen = slot.rescueResult
+                elseif elapsed >= rescueAfter and not slot.rescuing then
+                    -- Local rescue runs in its own slice-yielding thread; the main tick loop keeps
+                    -- servicing the board, arrow and status while it searches.
+                    local s = slot
+                    s.rescuing = true
+                    task.spawn(function()
+                        local res = pickLocalMove(s.posClone, {
+                            budget = s.fast and 0.10 or 0.14,
+                            maxDepth = 4,
+                            yieldEvery = 0.008,
+                            shouldStop = function()
+                                return slot ~= s or s.played or s.result ~= nil
+                            end,
+                        })
+                        if slot == s and not s.played and not s.result and res then
+                            s.rescueResult = res
+                        end
+                        if slot == s then s.rescuing = false end
+                    end)
                 end
             end
             if chosen and elapsed >= slot.planDelay then
